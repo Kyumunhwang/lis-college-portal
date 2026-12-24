@@ -79,18 +79,38 @@ export default function TranscriptParserPage() {
       });
 
       setUploadProgress(85);
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: {
+        error?: string;
+        totalFiles?: number;
+        successCount?: number;
+        failedCount?: number;
+        results?: UploadResultItem[];
+      } | null = null;
+
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (!data) {
+        setErrorMessage(
+          `서버 응답을 해석하지 못했습니다 (HTTP ${res.status}). 잠시 후 다시 시도해주세요.`
+        );
+        return;
+      }
 
       if (res.ok) {
         setUploadReport({
-          total: data.totalFiles,
-          success: data.successCount,
-          failed: data.failedCount,
+          total: data.totalFiles ?? selectedFiles.length,
+          success: data.successCount ?? 0,
+          failed: data.failedCount ?? 0,
           results: data.results || [],
         });
         setUploadProgress(100);
       } else {
-        setErrorMessage(data.error || "성적표 일괄 파싱에 실패했습니다.");
+        setErrorMessage(data.error || `성적표 일괄 파싱에 실패했습니다 (HTTP ${res.status}).`);
       }
     } catch {
       setErrorMessage("네트워크 통신 중 오류가 발생했습니다. 다시 시도해주세요.");

@@ -29,11 +29,11 @@ prisma/*.db-shm
 prisma/*.db-wal
 
 # Student Transcripts & Personal Information (PII Protection)
-[Tt]ranscript/
-[Tt]ranscripts/
+/[Tt]ranscript/
+/[Tt]ranscripts/
 *.pdf
-[Ee]xtra/
-[Ee]xtra.zip
+/[Ee]xtra/
+/[Ee]xtra.zip
 *.xlsx
 
 # Logs

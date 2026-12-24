@@ -43,100 +43,380 @@ export interface ParsedTranscriptResult {
   semesters: ParsedSemester[];
 }
 
+interface TermSummary {
+  gradeLevel: number;
+  gpa: number;
+  credits: number;
+}
+
 /**
- * Runs Python pypdf high-precision parser
+ * Extracts raw text from a PDF buffer using pdf-parse v2 (pure JS/TS, Vercel-compatible).
+ */
+async function extractTextWithPdfParse(pdfBuffer: Buffer): Promise<string> {
+  const { PDFParse } = await import("pdf-parse");
+  const parser = new PDFParse({ data: pdfBuffer });
+  try {
+    const result = await parser.getText();
+    return result.text || "";
+  } finally {
+    await parser.destroy().catch(() => {});
+  }
+}
+
+/**
+ * Deterministic Gradelink Official Transcript text parser (TypeScript port of scripts/parse_transcript.py).
+ */
+export function parseGradelinkText(fullText: string, filename: string): ParsedTranscriptResult {
+  const filenameMatch = filename.match(/^(\d{4})\s*-\s*([^.]+)\.pdf$/i);
+  const studentCode = filenameMatch ? filenameMatch[1].trim() : "0000";
+  const nameFromFile = filenameMatch ? filenameMatch[2].trim() : filename.replace(/\.pdf$/i, "");
+
+  // 1. Name & Korean Name
+  let nameEn = nameFromFile;
+  let nameKo: string | null = null;
+  const nameMatch = fullText.match(/Name:\s*([^\n\r]+?)\s*Birth Date:/i);
+  if (nameMatch) {
+    const rawName = nameMatch[1].trim();
+    const koChars = rawName.match(/[\uAC00-\uD7AF]+/g);
+    if (koChars && koChars.length > 0) {
+      nameKo = koChars.join(" ");
+      nameEn = rawName.replace(/[\uAC00-\uD7AF]+/g, "").replace(/\s+/g, " ").trim();
+    } else {
+      nameEn = rawName;
+    }
+  }
+
+  // 2. Birth Date (MM/DD/YYYY -> YYYY-MM-DD)
+  let birthDate: string | null = null;
+  const bMatch = fullText.match(/Birth Date:\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+  if (bMatch) {
+    birthDate = `${bMatch[3]}-${bMatch[1]}-${bMatch[2]}`;
+  }
+
+  // 3. Gender
+  let gender: string | null = null;
+  const gMatch = fullText.match(/Gender:\s*(Female|Male|F|M)\b/i);
+  if (gMatch) {
+    gender = gMatch[1].toUpperCase().startsWith("F") ? "F" : "M";
+  }
+
+  // 4. Dates
+  let entryDate: string | null = null;
+  const eMatch = fullText.match(/Entry Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  if (eMatch) {
+    entryDate = `${eMatch[3]}-${eMatch[1]}-${eMatch[2]}`;
+  }
+
+  let withdrawalDate: string | null = null;
+  const wMatch = fullText.match(/Withdrawal Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  if (wMatch) {
+    withdrawalDate = `${wMatch[3]}-${wMatch[1]}-${wMatch[2]}`;
+  }
+
+  let graduationDate: string | null = null;
+  const grMatch = fullText.match(/Graduation Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  if (grMatch) {
+    graduationDate = `${grMatch[3]}-${grMatch[1]}-${grMatch[2]}`;
+  }
+
+  // 5. Parent & Address
+  let parentName: string | null = null;
+  const pMatch = fullText.match(/Parent\/Guardian:\s*([^\n\r]+?)(?=\s*Address:|\s*City:|$)/);
+  if (pMatch) {
+    parentName = pMatch[1].trim();
+  }
+
+  let address: string | null = null;
+  const addrMatch = fullText.match(/Address:\s*([^\n\r]+?)\s*City:\s*([^\n\r]+?)\s*State:\s*([^\n\r]+?)(?:\s|$)/);
+  if (addrMatch) {
+    address = `${addrMatch[1].trim()}, ${addrMatch[2].trim()}, ${addrMatch[3].trim()}`;
+  }
+
+  // 6. Cumulative Reported GPA & Credits
+  let reportedCumGpa: number | null = null;
+  let reportedCredits: number | null = null;
+  const cumMatch = fullText.match(/Un-Weighted Cumulative GPA:\s*([\d.]+)\s*Cumulative Credits:\s*([\d.]+)/);
+  if (cumMatch) {
+    reportedCumGpa = parseFloat(cumMatch[1]);
+    reportedCredits = parseFloat(cumMatch[2]);
+  }
+
+  // 7. Summary entries: "Grade Level: 9   GPA: 4.00   Credits: 3.500"
+  const termSummaries: TermSummary[] = [];
+  const summaryRegex = /Grade Level:\s*(\d+)\s+GPA:\s*([\d.]+)\s+Credits:\s*([\d.]+)/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = summaryRegex.exec(fullText)) !== null) {
+    termSummaries.push({
+      gradeLevel: parseInt(sm[1], 10),
+      gpa: parseFloat(sm[2]),
+      credits: parseFloat(sm[3]),
+    });
+  }
+
+  const currentGradeLevel =
+    termSummaries.length > 0 ? termSummaries[termSummaries.length - 1].gradeLevel : 11;
+
+  // 8. Semester Blocks
+  const semRegex = /(Semester\s+[12]\s+\d{4}-\d{4}|(?:Summer|Winter)\s+Semester\s+\d{4})/gi;
+  const semMatches: Array<{ index: number; header: string }> = [];
+  let semMatch: RegExpExecArray | null;
+  while ((semMatch = semRegex.exec(fullText)) !== null) {
+    semMatches.push({ index: semMatch.index, header: semMatch[1].trim() });
+  }
+
+  const endIdxGlobal = fullText.indexOf("Un-Weighted Cumulative GPA");
+  const endOfSemesters = endIdxGlobal === -1 ? fullText.length : endIdxGlobal;
+
+  const semesters: ParsedSemester[] = [];
+  for (let i = 0; i < semMatches.length; i++) {
+    const startIdx = semMatches[i].index;
+    const endIdx = i + 1 < semMatches.length ? semMatches[i + 1].index : endOfSemesters;
+    const block = fullText.slice(startIdx, endIdx);
+    const header = semMatches[i].header;
+
+    let termName = "Semester 1";
+    let academicYear = "2023-2024";
+
+    const s1 = header.match(/^(Semester\s+[12])\s+(\d{4}-\d{4})$/i);
+    if (s1) {
+      termName = s1[1].trim();
+      academicYear = s1[2].trim();
+    } else {
+      const s2 = header.match(/^(Summer|Winter)\s+Semester\s+(\d{4})$/i);
+      if (s2) {
+        termName = `${s2[1]} Semester`;
+        const year = parseInt(s2[2], 10);
+        academicYear = `${year - 1}-${year}`;
+      }
+    }
+
+    const summary = i < termSummaries.length ? termSummaries[i] : null;
+    const semGradeLevel = summary ? summary.gradeLevel : currentGradeLevel;
+    const reportedTermGpa = summary ? summary.gpa : null;
+
+    const courses: ParsedCourse[] = [];
+    const lines = block.split(/\r?\n/);
+    let inClasses = false;
+
+    for (const rawLine of lines) {
+      const lineStr = rawLine.trim();
+      if (!lineStr) continue;
+      if (lineStr.includes("Class Title") && lineStr.includes("Credits")) {
+        inClasses = true;
+        continue;
+      }
+      if (!inClasses) continue;
+      if (lineStr.startsWith("Semester ") || lineStr.startsWith("Un-Weighted")) {
+        break;
+      }
+
+      const cm = lineStr.match(/^(.+?)\s+([A-D][+-]?|F|Pass|P|NM|N\/A|W)\s+([\d.]+)\s*$/i);
+      if (cm) {
+        courses.push({
+          courseTitle: cm[1].trim(),
+          letterGrade: cm[2].trim(),
+          credits: parseFloat(cm[3]),
+        });
+      }
+    }
+
+    semesters.push({
+      academicYear,
+      termName,
+      gradeLevel: semGradeLevel,
+      reportedTermGpa,
+      courses,
+    });
+  }
+
+  let status = "ENROLLED";
+  if (withdrawalDate) {
+    status = "WITHDRAWAL";
+  } else if (graduationDate) {
+    status = "GRADUATED";
+  }
+
+  return {
+    student: {
+      studentCode,
+      nameEn,
+      nameKo,
+      gradeLevel: currentGradeLevel,
+      status,
+      birthDate,
+      gender,
+      entryDate,
+      graduationDate,
+      withdrawalDate,
+      parentName,
+      address,
+      reportedCumGpa,
+      reportedCredits,
+    },
+    semesters,
+  };
+}
+
+/**
+ * Runs local Python pypdf parser as a fallback in development environments.
  */
 function runPythonParser(pdfBuffer: Buffer, filename: string): Promise<ParsedTranscriptResult> {
   return new Promise((resolve, reject) => {
     const tempDir = os.tmpdir();
-    const tempFile = path.join(tempDir, `transcript_${Date.now()}_${Math.random().toString(36).substring(7)}.pdf`);
+    const tempFile = path.join(
+      tempDir,
+      `transcript_${Date.now()}_${Math.random().toString(36).substring(7)}.pdf`
+    );
     fs.writeFileSync(tempFile, pdfBuffer);
 
     const scriptPath = path.resolve(process.cwd(), "scripts/parse_transcript.py");
 
-    execFile("python", [scriptPath, tempFile, filename], { maxBuffer: 10 * 1024 * 1024 }, (error, stdout, stderr) => {
-      // Clean up temp file
-      try {
-        if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
-      } catch (e) {
-        // ignore
-      }
+    execFile(
+      "python",
+      [scriptPath, tempFile, filename],
+      { maxBuffer: 10 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        try {
+          if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+        } catch {
+          // ignore cleanup failure
+        }
 
-      if (error) {
-        console.error("Python parser error:", stderr || error);
-        return reject(error);
-      }
+        if (error) {
+          console.error("Python parser error:", stderr || error);
+          return reject(error);
+        }
 
-      try {
-        const result = JSON.parse(stdout);
-        resolve(result);
-      } catch (parseErr) {
-        console.error("Failed to parse python output JSON:", stdout);
-        reject(parseErr);
+        try {
+          const result = JSON.parse(stdout);
+          resolve(result);
+        } catch (parseErr) {
+          console.error("Failed to parse python output JSON:", stdout);
+          reject(parseErr);
+        }
       }
-    });
+    );
   });
 }
 
 /**
- * Parses a Gradelink transcript PDF buffer
- * Priority 1: High-precision deterministic Python parser (100% accurate, fast, no API key required)
- * Fallback: Gemini Document API (if available and python fails)
+ * Parses a Gradelink transcript PDF using Gemini Multimodal API.
+ */
+async function parseWithGemini(
+  pdfBuffer: Buffer,
+  filename: string
+): Promise<ParsedTranscriptResult> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey.trim() === "" || apiKey === "your-gemini-api-key") {
+    throw new Error("GEMINI_API_KEY is not configured");
+  }
+
+  const genAI = new GoogleGenerativeAI(apiKey);
+  const model = genAI.getGenerativeModel({
+    model: "gemini-2.5-flash",
+    generationConfig: { responseMimeType: "application/json" },
+  });
+
+  const pdfBase64 = pdfBuffer.toString("base64");
+  const prompt = `Extract the Gradelink Official Transcript from this PDF (filename: "${filename}") into strictly valid JSON matching this exact schema:
+{
+  "student": {
+    "studentCode": "4-digit code from filename (e.g. 1017)",
+    "nameEn": "English full name",
+    "nameKo": "Korean name if present, else null",
+    "gradeLevel": 11,
+    "status": "ENROLLED | GRADUATED | WITHDRAWAL",
+    "birthDate": "YYYY-MM-DD or null",
+    "gender": "M | F | null",
+    "entryDate": "YYYY-MM-DD or null",
+    "graduationDate": "YYYY-MM-DD or null",
+    "withdrawalDate": "YYYY-MM-DD or null",
+    "parentName": "string or null",
+    "address": "string or null",
+    "reportedCumGpa": number or null,
+    "reportedCredits": number or null
+  },
+  "semesters": [
+    {
+      "academicYear": "YYYY-YYYY (e.g. 2025-2026)",
+      "termName": "Semester 1 | Semester 2 | Summer Semester | Winter Semester",
+      "gradeLevel": 9,
+      "reportedTermGpa": number or null,
+      "courses": [
+        {
+          "courseTitle": "exact course title",
+          "letterGrade": "A+, A, A-, B+, B, B-, C+, C, C-, D+, D, D-, F, P, Pass, NM, N/A, or W",
+          "credits": 0.5
+        }
+      ]
+    }
+  ]
+}
+For Summer/Winter Semester YYYY, set academicYear to "(YYYY-1)-YYYY" and termName to "Summer Semester" or "Winter Semester".`;
+
+  const result = await model.generateContent([
+    prompt,
+    {
+      inlineData: {
+        mimeType: "application/pdf",
+        data: pdfBase64,
+      },
+    },
+  ]);
+
+  const responseText = result.response.text();
+  const cleanJson = responseText.replace(/```json/gi, "").replace(/```/g, "").trim();
+  return JSON.parse(cleanJson) as ParsedTranscriptResult;
+}
+
+/**
+ * Parses a Gradelink transcript PDF buffer into structured student & semester data.
+ * Priority 1: Pure TypeScript pdf-parse v2 + deterministic regex parser (Vercel & local compatible)
+ * Priority 2: Local Python pypdf parser (if available)
+ * Priority 3: Gemini Multimodal API fallback (requires GEMINI_API_KEY)
  */
 export async function parseGradelinkTranscriptPDF(
   pdfBuffer: Buffer,
   filename: string
 ): Promise<ParsedTranscriptResult> {
-  // 1. Try local Python pypdf parser first
+  const hasCourses = (r: ParsedTranscriptResult | null | undefined) =>
+    Boolean(r && Array.isArray(r.semesters) && r.semesters.some((s) => s.courses?.length > 0));
+
+  // 1. Pure TypeScript pdf-parse v2 parser (works on both Vercel serverless and local)
+  try {
+    const text = await extractTextWithPdfParse(pdfBuffer);
+    if (text.trim().length > 0) {
+      const tsResult = parseGradelinkText(text, filename);
+      if (hasCourses(tsResult)) {
+        return tsResult;
+      }
+      console.warn(`pdf-parse extracted text for ${filename}, but no course rows matched. Trying fallbacks.`);
+    }
+  } catch (tsErr) {
+    console.warn(`pdf-parse failed for ${filename}:`, tsErr);
+  }
+
+  // 2. Local Python pypdf parser fallback (only works when python + pypdf exist)
   try {
     const pyResult = await runPythonParser(pdfBuffer, filename);
-    if (pyResult && pyResult.student && pyResult.student.studentCode) {
+    if (hasCourses(pyResult)) {
       return pyResult;
     }
-  } catch (err) {
-    console.warn(`Local python parser failed for ${filename}, attempting Gemini API fallback:`, err);
+  } catch (pyErr) {
+    console.warn(`Local python parser unavailable/failed for ${filename}:`, pyErr);
   }
 
-  // 2. Gemini API Fallback
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey && apiKey.trim() !== "" && apiKey !== "your-gemini-api-key") {
-    try {
-      const genAI = new GoogleGenerativeAI(apiKey);
-      const model = genAI.getGenerativeModel({
-        model: "gemini-1.5-flash",
-        generationConfig: { responseMimeType: "application/json" },
-      });
-
-      const pdfBase64 = pdfBuffer.toString("base64");
-      const prompt = `Extract Gradelink transcript JSON for ${filename}. Extract studentCode, nameEn, nameKo, birthDate, gender, gradeLevel, status, and all semesters and courses.`;
-
-      const result = await model.generateContent([
-        prompt,
-        {
-          inlineData: {
-            mimeType: "application/pdf",
-            data: pdfBase64,
-          },
-        },
-      ]);
-
-      const responseText = result.response.text();
-      const cleanJson = responseText.replace(/```json/gi, "").replace(/```/g, "").trim();
-      return JSON.parse(cleanJson);
-    } catch (gErr) {
-      console.error("Gemini fallback failed:", gErr);
+  // 3. Gemini API fallback
+  try {
+    const geminiResult = await parseWithGemini(pdfBuffer, filename);
+    if (hasCourses(geminiResult)) {
+      return geminiResult;
     }
+  } catch (gErr) {
+    console.error(`Gemini fallback failed for ${filename}:`, gErr);
   }
 
-  // Default fallback if everything fails
-  const filenameMatch = filename.match(/^(\d{4})\s*-\s*([^.]+)\.pdf$/i);
-  return {
-    student: {
-      studentCode: filenameMatch ? filenameMatch[1].trim() : "0000",
-      nameEn: filenameMatch ? filenameMatch[2].trim() : filename.replace(/\.pdf$/i, ""),
-      gradeLevel: 11,
-      status: "ENROLLED",
-    },
-    semesters: [],
-  };
+  throw new Error(
+    "PDF에서 성적(학기/과목) 데이터를 추출하지 못했습니다. Gradelink 공식 성적표 PDF인지 확인해주세요."
+  );
 }
