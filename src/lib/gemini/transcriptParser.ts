@@ -198,7 +198,7 @@ function ensurePdfJsPolyfills(): void {
 /**
  * Extracts raw text from a PDF buffer using pdf-parse v2 (pure JS/TS, Vercel-compatible).
  */
-async function extractTextWithPdfParse(pdfBuffer: Buffer): Promise<string> {
+export async function extractTextWithPdfParse(pdfBuffer: Buffer): Promise<string> {
   ensurePdfJsPolyfills();
   const { PDFParse } = await import("pdf-parse");
 

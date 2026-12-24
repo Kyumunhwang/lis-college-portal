@@ -8,6 +8,10 @@ const nextConfig = {
         "./node_modules/pdfjs-dist/legacy/build/**/*",
         "./node_modules/pdf-parse/dist/**/*",
       ],
+      "/api/activities/upload": [
+        "./node_modules/pdfjs-dist/legacy/build/**/*",
+        "./node_modules/pdf-parse/dist/**/*",
+      ],
     },
   },
 };

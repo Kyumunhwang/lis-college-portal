@@ -73,6 +73,7 @@ export default function ExtraAnalyticsPage() {
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [currentStatusText, setCurrentStatusText] = useState("");
   const [response, setResponse] = useState<UploadResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -80,11 +81,18 @@ export default function ExtraAnalyticsPage() {
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
   const [searchTerm, setSearchTerm] = useState("");
 
+  const isSupportedActivityFile = (file: File) => {
+    const lower = file.name.toLowerCase();
+    return lower.endsWith(".docx") || lower.endsWith(".pdf");
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) {
-      const files = Array.from(e.target.files).filter((f) =>
-        f.name.toLowerCase().endsWith(".docx")
-      );
+      const files = Array.from(e.target.files).filter(isSupportedActivityFile);
+      if (files.length === 0) {
+        setErrorMessage("업로드 가능한 .docx 또는 .pdf 파일이 없습니다.");
+        return;
+      }
       setSelectedFiles(files);
       setResponse(null);
       setErrorMessage(null);
@@ -94,9 +102,11 @@ export default function ExtraAnalyticsPage() {
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     if (e.dataTransfer.files) {
-      const files = Array.from(e.dataTransfer.files).filter((f) =>
-        f.name.toLowerCase().endsWith(".docx")
-      );
+      const files = Array.from(e.dataTransfer.files).filter(isSupportedActivityFile);
+      if (files.length === 0) {
+        setErrorMessage("업로드 가능한 .docx 또는 .pdf 파일이 없습니다.");
+        return;
+      }
       setSelectedFiles(files);
       setResponse(null);
       setErrorMessage(null);
@@ -105,7 +115,7 @@ export default function ExtraAnalyticsPage() {
 
   const handleUploadAndParse = async () => {
     if (selectedFiles.length === 0) {
-      setErrorMessage("업로드할 MS-Word (.docx) 파일을 최소 1개 이상 선택해주세요.");
+      setErrorMessage("업로드할 MS-Word (.docx) 또는 PDF (.pdf) 파일을 최소 1개 이상 선택해주세요.");
       return;
     }
 
@@ -115,38 +125,107 @@ export default function ExtraAnalyticsPage() {
       return;
     }
 
-    setIsUploading(true);
-    setUploadProgress(10);
-    setErrorMessage(null);
+    const VERCEL_SAFE_FILE_LIMIT = 4 * 1024 * 1024; // 4MB (Vercel 4.5MB limit)
 
-    const formData = new FormData();
-    selectedFiles.forEach((file) => {
-      formData.append("files", file);
-    });
-    formData.append("semester", effectiveSemester);
-    formData.append("gradeLevel", gradeLevel);
-    formData.append("overwrite", overwrite ? "true" : "false");
+    setIsUploading(true);
+    setUploadProgress(0);
+    setCurrentStatusText("");
+    setErrorMessage(null);
+    setResponse(null);
+
+    const aggregatedResults: UploadResultItem[] = [];
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    let unmatchedCount = 0;
 
     try {
-      setUploadProgress(40);
-      const res = await fetch("/api/activities/upload", {
-        method: "POST",
-        body: formData,
-      });
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const file = selectedFiles[i];
+        setCurrentStatusText(`${i + 1}/${selectedFiles.length}: ${file.name}`);
 
-      setUploadProgress(85);
-      const data = await res.json();
+        if (file.size > VERCEL_SAFE_FILE_LIMIT) {
+          aggregatedResults.push({
+            filename: file.name,
+            rawName: file.name.replace(/\.(docx|pdf)$/i, "").trim(),
+            status: "ERROR",
+            error: "파일 크기가 4MB 제한을 초과했습니다 (Vercel 요청 용량 제한).",
+            matchedStudent: null,
+            data: null,
+          });
+          setUploadProgress(Math.round(((i + 1) / selectedFiles.length) * 100));
+          continue;
+        }
 
-      if (!res.ok) {
-        throw new Error(data.error || "파일 파싱 및 DB 업데이트에 실패했습니다.");
+        // Send 1 file per request to avoid Vercel HTTP 413 (Payload Too Large) and 504 timeouts
+        const formData = new FormData();
+        formData.append("files", file);
+        formData.append("semester", effectiveSemester);
+        formData.append("gradeLevel", gradeLevel);
+        formData.append("overwrite", overwrite ? "true" : "false");
+
+        try {
+          const res = await fetch("/api/activities/upload", {
+            method: "POST",
+            body: formData,
+          });
+
+          const rawText = await res.text();
+          let data: UploadResponse & { error?: string } | null = null;
+          try {
+            data = rawText ? JSON.parse(rawText) : null;
+          } catch {
+            data = null;
+          }
+
+          if (res.ok && data?.results && data.results.length > 0) {
+            const item = data.results[0];
+            aggregatedResults.push(item);
+            if (item.status === "INSERTED") insertedCount++;
+            else if (item.status === "UPDATED") updatedCount++;
+            else if (item.status === "SKIPPED") skippedCount++;
+            else if (item.status === "UNMATCHED") unmatchedCount++;
+          } else {
+            aggregatedResults.push({
+              filename: file.name,
+              rawName: file.name.replace(/\.(docx|pdf)$/i, "").trim(),
+              status: "ERROR",
+              error:
+                res.status === 413
+                  ? "요청 용량이 서버 제한(4.5MB)을 초과했습니다."
+                  : data?.error || `파싱 요청 실패 (HTTP ${res.status})`,
+              matchedStudent: null,
+              data: null,
+            });
+          }
+        } catch {
+          aggregatedResults.push({
+            filename: file.name,
+            rawName: file.name.replace(/\.(docx|pdf)$/i, "").trim(),
+            status: "ERROR",
+            error: "네트워크 통신 중 오류가 발생했습니다.",
+            matchedStudent: null,
+            data: null,
+          });
+        }
+
+        setUploadProgress(Math.round(((i + 1) / selectedFiles.length) * 100));
+        setResponse({
+          success: true,
+          totalFiles: selectedFiles.length,
+          matchedCount: insertedCount + updatedCount + skippedCount,
+          insertedCount,
+          updatedCount,
+          skippedCount,
+          unmatchedCount,
+          semester: effectiveSemester,
+          gradeLevel,
+          results: [...aggregatedResults],
+        });
       }
-
-      setUploadProgress(100);
-      setResponse(data);
-    } catch (err: any) {
-      setErrorMessage(err.message || "오류가 발생했습니다.");
     } finally {
       setIsUploading(false);
+      setCurrentStatusText("");
     }
   };
 
@@ -176,10 +255,10 @@ export default function ExtraAnalyticsPage() {
             </div>
             <div>
               <h1 className="text-xl font-bold font-sans">
-                비교과 활동 & Word 파싱 (Extra-Curricular Word Parser)
+                비교과 활동 & Word/PDF 파싱 (Extra-Curricular Parser)
               </h1>
               <p className="text-xs text-slate-400 mt-0.5">
-                학기별 고교(9~12학년) 학생 MS-Word (.docx) 활동 기록 일괄 파싱 및 DB 자동 동기화
+                학기별 고교(9~12학년) 학생 MS-Word (.docx) 및 PDF (.pdf) 활동 기록 일괄 파싱 및 DB 자동 동기화
               </p>
             </div>
           </div>
@@ -201,10 +280,10 @@ export default function ExtraAnalyticsPage() {
         <div className="border-b border-slate-100 pb-4">
           <h2 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
             <Layers className="w-4 h-4 text-emerald-600" />
-            <span>학기 및 학년 설정 후 Word(.docx) 파일 업로드</span>
+            <span>학기 및 학년 설정 후 Word(.docx) / PDF(.pdf) 파일 업로드</span>
           </h2>
           <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-            각 학기 Google ClassOn에 있는 Extra Student Report Card (pg. 3-4) 폴더를 MS-word로 다운로드해서 해당하는 활동 학기, 대상 학년을 알맞게 선택한 다음 다운로드한 해당 학년의 MS-word 파일을 업로드하고 아래 &apos;선택된 Word 파일 일괄 파싱 및 DB 업데이트 실행&apos;을 누르면 비교과 활동 자료가 일괄 자동 업데이트 됩니다.
+            각 학기 Google ClassOn에 있는 Extra Student Report Card (pg. 3-4) 폴더의 MS-Word (.docx) 또는 PDF (.pdf) 파일을 다운로드해서 해당하는 활동 학기, 대상 학년을 알맞게 선택한 다음 파일을 업로드하고 아래 &apos;선택된 파일 일괄 파싱 및 DB 업데이트 실행&apos;을 누르면 비교과 활동 자료가 일괄 자동 업데이트 됩니다.
           </p>
         </div>
 
@@ -307,19 +386,19 @@ export default function ExtraAnalyticsPage() {
             <UploadCloud className="w-7 h-7" />
           </div>
           <h3 className="text-sm font-bold text-slate-900 mb-1">
-            MS-Word (.docx) 파일을 여기에 끌어다 놓으세요
+            MS-Word (.docx) 또는 PDF (.pdf) 파일을 여기에 끌어다 놓으세요
           </h3>
           <p className="text-xs text-slate-500 mb-4 max-w-md mx-auto">
-            여러 학생의 활동 기록 Word 파일을 한 번에 다중 선택하여 업로드할 수 있습니다. (예: 9학년 전체 30~50개 파일 일괄 처리)
+            여러 학생의 활동 기록 파일(.docx, .pdf)을 한 번에 다중 선택하여 업로드할 수 있습니다. (파일당 최대 4MB, 1건씩 안전 순차 전송)
           </p>
 
           <label className="inline-flex items-center space-x-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold shadow-md transition cursor-pointer">
             <FileText className="w-4 h-4" />
-            <span>내 컴퓨터에서 Word 파일 선택</span>
+            <span>내 컴퓨터에서 Word / PDF 파일 선택</span>
             <input
               type="file"
               multiple
-              accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+              accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
               onChange={handleFileChange}
               className="hidden"
             />
@@ -364,11 +443,15 @@ export default function ExtraAnalyticsPage() {
         {isUploading && (
           <div className="space-y-2">
             <div className="flex justify-between text-xs text-slate-600">
-              <span className="flex items-center space-x-1.5">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-                <span>Word 파일 파싱 및 학생 명단 대조 동기화 진행 중...</span>
+              <span className="flex items-center space-x-1.5 min-w-0">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
+                <span className="truncate">
+                  {currentStatusText
+                    ? `처리 중 (${currentStatusText})`
+                    : "활동 파일 파싱 및 학생 명단 대조 동기화 진행 중..."}
+                </span>
               </span>
-              <span className="font-mono font-bold">{uploadProgress}%</span>
+              <span className="font-mono font-bold shrink-0 ml-2">{uploadProgress}%</span>
             </div>
             <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden">
               <div
@@ -394,7 +477,7 @@ export default function ExtraAnalyticsPage() {
             ) : (
               <>
                 <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                <span>선택된 Word 파일 일괄 파싱 및 DB 업데이트 실행</span>
+                <span>선택된 파일 일괄 파싱 및 DB 업데이트 실행</span>
               </>
             )}
           </button>
@@ -561,6 +644,14 @@ export default function ExtraAnalyticsPage() {
                             미매칭
                           </span>
                         )}
+                        {item.status === "ERROR" && (
+                          <span
+                            title={item.error || ""}
+                            className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800"
+                          >
+                            오류
+                          </span>
+                        )}
                       </td>
                       <td className="p-3">
                         {item.matchedStudent ? (
@@ -582,6 +673,11 @@ export default function ExtraAnalyticsPage() {
                             <div className="text-[10px] text-slate-400 font-mono">
                               {item.filename}
                             </div>
+                            {item.error && (
+                              <div className="text-[10px] text-rose-500 mt-0.5 break-all">
+                                {item.error}
+                              </div>
+                            )}
                           </div>
                         )}
                       </td>
