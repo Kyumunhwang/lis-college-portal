@@ -9,7 +9,7 @@ import { classifySubjectCategory } from "@/lib/gpa/classifier";
 import { convertGradeToPoint, recalculateStudentGPAs } from "@/lib/gpa/calculator";
 
 const MAX_FILES = 50;
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB per PDF
+const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4MB per PDF (fits Vercel 4.5MB payload limit)
 const PDF_MAGIC_HEADER = "%PDF-";
 
 interface UploadResultItem {
@@ -98,7 +98,7 @@ export async function POST(request: Request) {
           error:
             file.size === 0
               ? "빈 파일입니다."
-              : "파일 크기가 10MB 제한을 초과했습니다.",
+              : "파일 크기가 4MB 제한을 초과했습니다 (Vercel 요청 용량 제한).",
         });
         continue;
       }

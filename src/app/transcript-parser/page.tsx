@@ -26,6 +26,7 @@ interface UploadResultItem {
 export default function TranscriptParserPage() {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [currentStatusText, setCurrentStatusText] = useState<string>("");
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [uploadReport, setUploadReport] = useState<{
     total: number;
@@ -62,60 +63,103 @@ export default function TranscriptParserPage() {
       return;
     }
 
-    setIsUploading(true);
-    setUploadProgress(15);
-    setErrorMessage(null);
+    const VERCEL_SAFE_FILE_LIMIT = 4 * 1024 * 1024; // 4MB (Vercel serverless payload limit is 4.5MB)
 
-    const formData = new FormData();
-    selectedFiles.forEach((file) => {
-      formData.append("files", file);
-    });
+    setIsUploading(true);
+    setUploadProgress(0);
+    setCurrentStatusText("");
+    setErrorMessage(null);
+    setUploadReport(null);
+
+    const aggregatedResults: UploadResultItem[] = [];
+    let successTotal = 0;
+    let failedTotal = 0;
 
     try {
-      setUploadProgress(45);
-      const res = await fetch("/api/transcript/upload", {
-        method: "POST",
-        body: formData,
-      });
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const file = selectedFiles[i];
+        setCurrentStatusText(`${i + 1}/${selectedFiles.length}: ${file.name}`);
 
-      setUploadProgress(85);
-      const rawText = await res.text();
-      let data: {
-        error?: string;
-        totalFiles?: number;
-        successCount?: number;
-        failedCount?: number;
-        results?: UploadResultItem[];
-      } | null = null;
+        // Client-side guard against Vercel's 4.5MB per-request payload cap
+        if (file.size > VERCEL_SAFE_FILE_LIMIT) {
+          failedTotal++;
+          aggregatedResults.push({
+            filename: file.name,
+            studentCode: file.name.match(/^(\d{4})/)?.[1] ?? "N/A",
+            nameEn: file.name.replace(/\.pdf$/i, ""),
+            status: "FAILED",
+            error: "파일 크기가 4MB를 초과해 업로드할 수 없습니다 (Vercel 요청 제한).",
+          });
+          setUploadProgress(Math.round(((i + 1) / selectedFiles.length) * 100));
+          continue;
+        }
 
-      try {
-        data = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        data = null;
-      }
+        // Send 1 PDF per request to prevent HTTP 413 (Payload Too Large) & 504 timeouts
+        const formData = new FormData();
+        formData.append("files", file);
 
-      if (!data) {
-        setErrorMessage(
-          `서버 응답을 해석하지 못했습니다 (HTTP ${res.status}). 잠시 후 다시 시도해주세요.`
-        );
-        return;
-      }
+        try {
+          const res = await fetch("/api/transcript/upload", {
+            method: "POST",
+            body: formData,
+          });
 
-      if (res.ok) {
+          const rawText = await res.text();
+          let data: {
+            error?: string;
+            results?: UploadResultItem[];
+          } | null = null;
+
+          try {
+            data = rawText ? JSON.parse(rawText) : null;
+          } catch {
+            data = null;
+          }
+
+          if (res.ok && data?.results && data.results.length > 0) {
+            const item = data.results[0];
+            aggregatedResults.push(item);
+            if (item.status === "SUCCESS") {
+              successTotal++;
+            } else {
+              failedTotal++;
+            }
+          } else {
+            failedTotal++;
+            const errMsg =
+              res.status === 413
+                ? "요청 용량이 서버 제한(4.5MB)을 초과했습니다."
+                : data?.error || `파싱 요청 실패 (HTTP ${res.status})`;
+            aggregatedResults.push({
+              filename: file.name,
+              studentCode: file.name.match(/^(\d{4})/)?.[1] ?? "N/A",
+              nameEn: file.name.replace(/\.pdf$/i, ""),
+              status: "FAILED",
+              error: errMsg,
+            });
+          }
+        } catch {
+          failedTotal++;
+          aggregatedResults.push({
+            filename: file.name,
+            studentCode: file.name.match(/^(\d{4})/)?.[1] ?? "N/A",
+            nameEn: file.name.replace(/\.pdf$/i, ""),
+            status: "FAILED",
+            error: "네트워크 통신 중 오류가 발생했습니다.",
+          });
+        }
+
+        setUploadProgress(Math.round(((i + 1) / selectedFiles.length) * 100));
         setUploadReport({
-          total: data.totalFiles ?? selectedFiles.length,
-          success: data.successCount ?? 0,
-          failed: data.failedCount ?? 0,
-          results: data.results || [],
+          total: selectedFiles.length,
+          success: successTotal,
+          failed: failedTotal,
+          results: [...aggregatedResults],
         });
-        setUploadProgress(100);
-      } else {
-        setErrorMessage(data.error || `성적표 일괄 파싱에 실패했습니다 (HTTP ${res.status}).`);
       }
-    } catch {
-      setErrorMessage("네트워크 통신 중 오류가 발생했습니다. 다시 시도해주세요.");
     } finally {
       setIsUploading(false);
+      setCurrentStatusText("");
     }
   };
 
@@ -236,11 +280,18 @@ export default function TranscriptParserPage() {
 
         {/* Progress Bar */}
         {isUploading && (
-          <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
-            <div
-              className="bg-blue-600 h-full rounded-full transition-all duration-300"
-              style={{ width: `${uploadProgress}%` }}
-            />
+          <div className="space-y-1.5">
+            {currentStatusText && (
+              <p className="text-[11px] font-mono text-slate-500 truncate">
+                처리 중: {currentStatusText}
+              </p>
+            )}
+            <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+              <div
+                className="bg-blue-600 h-full rounded-full transition-all duration-300"
+                style={{ width: `${uploadProgress}%` }}
+              />
+            </div>
           </div>
         )}
 
