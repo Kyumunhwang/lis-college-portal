@@ -189,105 +189,109 @@ export async function POST(request: Request) {
           },
         });
 
-        // Upsert each semester & replace courses while preserving Credit Make-up overrides
-        await prisma.$transaction(async (tx) => {
-          for (const sem of validSemesters) {
-            const semGradeLevel =
-              sem.gradeLevel && sem.gradeLevel >= 9 && sem.gradeLevel <= 12
-                ? sem.gradeLevel
-                : maxGrade;
+        // Fetch existing semesters for this student once (minimizes roundtrips over Supabase pooler)
+        const existingSemesters = await prisma.semesterRecord.findMany({
+          where: { studentId: student.id },
+          include: { courses: true },
+        });
+        const existingSemesterMap = new Map(
+          existingSemesters.map((s) => [`${s.academicYear}__${s.termName}`, s])
+        );
 
-            const existingSemester = await tx.semesterRecord.findUnique({
-              where: {
-                studentId_academicYear_termName: {
+        // Upsert each semester & replace courses atomically per semester (avoids Prisma 5s interactive tx timeout)
+        for (const sem of validSemesters) {
+          const semGradeLevel =
+            sem.gradeLevel && sem.gradeLevel >= 9 && sem.gradeLevel <= 12
+              ? sem.gradeLevel
+              : maxGrade;
+
+          const semKey = `${sem.academicYear}__${sem.termName}`;
+          const existingSemester = existingSemesterMap.get(semKey);
+
+          // Preserve any manual Credit Make-up records by courseTitle
+          const makeupMap = new Map<
+            string,
+            {
+              isCreditMakeup: boolean;
+              adjustedGrade: string | null;
+              adjustedGradePoint: number | null;
+              makeupReason: string | null;
+            }
+          >();
+          if (existingSemester) {
+            for (const existingCourse of existingSemester.courses) {
+              if (existingCourse.isCreditMakeup) {
+                makeupMap.set(existingCourse.courseTitle.trim().toLowerCase(), {
+                  isCreditMakeup: true,
+                  adjustedGrade: existingCourse.adjustedGrade,
+                  adjustedGradePoint: existingCourse.adjustedGradePoint,
+                  makeupReason: existingCourse.makeupReason,
+                });
+              }
+            }
+          }
+
+          const semRecord = existingSemester
+            ? await prisma.semesterRecord.update({
+                where: { id: existingSemester.id },
+                data: {
+                  gradeLevel: semGradeLevel,
+                  reportedTermGpa: sem.reportedTermGpa ?? existingSemester.reportedTermGpa,
+                },
+              })
+            : await prisma.semesterRecord.create({
+                data: {
                   studentId: student.id,
                   academicYear: sem.academicYear,
                   termName: sem.termName,
+                  gradeLevel: semGradeLevel,
+                  reportedTermGpa: sem.reportedTermGpa ?? null,
                 },
-              },
-              include: { courses: true },
-            });
-
-            // Preserve any manual Credit Make-up records by courseTitle
-            const makeupMap = new Map<
-              string,
-              {
-                isCreditMakeup: boolean;
-                adjustedGrade: string | null;
-                adjustedGradePoint: number | null;
-                makeupReason: string | null;
-              }
-            >();
-            if (existingSemester) {
-              for (const existingCourse of existingSemester.courses) {
-                if (existingCourse.isCreditMakeup) {
-                  makeupMap.set(existingCourse.courseTitle.trim().toLowerCase(), {
-                    isCreditMakeup: true,
-                    adjustedGrade: existingCourse.adjustedGrade,
-                    adjustedGradePoint: existingCourse.adjustedGradePoint,
-                    makeupReason: existingCourse.makeupReason,
-                  });
-                }
-              }
-            }
-
-            const semRecord = existingSemester
-              ? await tx.semesterRecord.update({
-                  where: { id: existingSemester.id },
-                  data: {
-                    gradeLevel: semGradeLevel,
-                    reportedTermGpa: sem.reportedTermGpa ?? existingSemester.reportedTermGpa,
-                  },
-                })
-              : await tx.semesterRecord.create({
-                  data: {
-                    studentId: student.id,
-                    academicYear: sem.academicYear,
-                    termName: sem.termName,
-                    gradeLevel: semGradeLevel,
-                    reportedTermGpa: sem.reportedTermGpa ?? null,
-                  },
-                });
-
-            if (existingSemester) {
-              await tx.courseGrade.deleteMany({
-                where: { semesterRecordId: semRecord.id },
               });
-            }
 
-            const coursesData = sem.courses.map((course) => {
-              const title = course.courseTitle.trim();
-              const category = classifySubjectCategory(title);
-              const { gradePoint, includeInGpa } = convertGradeToPoint(course.letterGrade);
-              const preserved = makeupMap.get(title.toLowerCase());
-              const parsedCredits =
-                typeof course.credits === "number" &&
-                Number.isFinite(course.credits) &&
-                course.credits >= 0 &&
-                course.credits <= 5.0
-                  ? course.credits
-                  : 0.5;
+          const coursesData = sem.courses.map((course) => {
+            const title = course.courseTitle.trim();
+            const category = classifySubjectCategory(title);
+            const { gradePoint, includeInGpa } = convertGradeToPoint(course.letterGrade);
+            const preserved = makeupMap.get(title.toLowerCase());
+            const parsedCredits =
+              typeof course.credits === "number" &&
+              Number.isFinite(course.credits) &&
+              course.credits >= 0 &&
+              course.credits <= 5.0
+                ? course.credits
+                : 0.5;
 
-              return {
-                semesterRecordId: semRecord.id,
-                courseTitle: title,
-                category,
-                credits: parsedCredits,
-                originalGrade: course.letterGrade.trim(),
-                unweightedGradePoint: gradePoint,
-                includeInGpa,
-                isCreditMakeup: preserved?.isCreditMakeup ?? false,
-                adjustedGrade: preserved?.adjustedGrade ?? null,
-                adjustedGradePoint: preserved?.adjustedGradePoint ?? null,
-                makeupReason: preserved?.makeupReason ?? null,
-              };
-            });
+            return {
+              semesterRecordId: semRecord.id,
+              courseTitle: title,
+              category,
+              credits: parsedCredits,
+              originalGrade: course.letterGrade.trim(),
+              unweightedGradePoint: gradePoint,
+              includeInGpa,
+              isCreditMakeup: preserved?.isCreditMakeup ?? false,
+              adjustedGrade: preserved?.adjustedGrade ?? null,
+              adjustedGradePoint: preserved?.adjustedGradePoint ?? null,
+              makeupReason: preserved?.makeupReason ?? null,
+            };
+          });
 
-            await tx.courseGrade.createMany({
+          if (existingSemester) {
+            await prisma.$transaction([
+              prisma.courseGrade.deleteMany({
+                where: { semesterRecordId: semRecord.id },
+              }),
+              prisma.courseGrade.createMany({
+                data: coursesData,
+              }),
+            ]);
+          } else {
+            await prisma.courseGrade.createMany({
               data: coursesData,
             });
           }
-        });
+        }
 
         // Recalculate all semester & cumulative GPAs from single source of truth
         const allSemesters = await prisma.semesterRecord.findMany({
