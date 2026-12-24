@@ -341,7 +341,10 @@ export function parseExtraActivityPdfText(
       currentSection = "CURRICULAR";
       continue;
     }
-    if (/^student\s+activities?/i.test(line) || (lower.includes("club name") && lower.includes("hour"))) {
+    if (
+      /^student\s+activities?/i.test(line) ||
+      (/\bclub\b/i.test(line) && /\bhours?\b/i.test(line) && /\bcontent\b/i.test(line))
+    ) {
       currentSection = "STUDENT_ACTIVITIES";
       continue;
     }
@@ -351,6 +354,14 @@ export function parseExtraActivityPdfText(
     }
     if (/^volunteer(?:\s+work|\s+service|\s+hours?)?$/i.test(line) || /^community\s+service/i.test(line)) {
       currentSection = "VOLUNTEER";
+      continue;
+    }
+
+    // Stop or ignore report-card page footers (e.g. "2026 Fall Semester Report Card", "KIM SERIN (김세린)")
+    if (
+      /\d{4}\s+(?:spring|fall|summer|winter)\s+semester\s+report\s+card/i.test(line) ||
+      /^[A-Z][A-Z\s,.-]+\([가-힣\s]+\)$/.test(line)
+    ) {
       continue;
     }
 
@@ -366,7 +377,7 @@ export function parseExtraActivityPdfText(
     // Skip generic column headers
     if (
       /^(club\s*name|hours?|content|date|description|activity|grade|type)$/i.test(line) ||
-      (lower.includes("club name") && lower.includes("content"))
+      (lower.includes("club") && lower.includes("content") && lower.includes("hours"))
     ) {
       continue;
     }
@@ -401,11 +412,23 @@ export function parseExtraActivityPdfText(
         volunteerList.push(cleaned);
       }
     } else if (currentSection === "STUDENT_ACTIVITIES") {
-      // Split off trailing hours/content columns (e.g., "Robotics Club 12 hrs Built robot")
-      const clubMatchRow = line.match(/^(.+?)(?:\s+\d+(?:\.\d+)?\s*(?:hrs?|hours?)\b.*)?$/i);
-      const clubName = (clubMatchRow ? clubMatchRow[1] : line).trim();
-      if (clubName && clubName !== "-" && clubName.toLowerCase() !== "n/a") {
-        studentActivitiesList.push(clubName);
+      // Skip bullet / wrapped description lines — extract ONLY the club title
+      if (/^[•·▪◦●*\-–]/.test(line)) continue;
+
+      // Primary pattern: "<Club Title> <Hours> [• Content ...]"
+      const titledWithHours = line.match(
+        /^([A-Za-z0-9가-힣][A-Za-z0-9가-힣\s&/().'-]{0,60}?)\s+\d+(?:\.\d+)?(?:\s*(?:hrs?|hours?))?(?:\s*[•·▪◦●*\-–]|\s*$)/i
+      );
+      if (titledWithHours) {
+        const clubName = titledWithHours[1].trim();
+        if (
+          clubName &&
+          clubName !== "-" &&
+          clubName.toLowerCase() !== "n/a" &&
+          !/^(club|hours?|content|date|\d{4}\s+(?:spring|fall|summer|winter))/i.test(clubName)
+        ) {
+          studentActivitiesList.push(clubName);
+        }
       }
     }
   }
