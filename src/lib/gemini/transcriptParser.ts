@@ -54,9 +54,12 @@ interface TermSummary {
  */
 async function extractTextWithPdfParse(pdfBuffer: Buffer): Promise<string> {
   const { PDFParse } = await import("pdf-parse");
-  const parser = new PDFParse({ data: pdfBuffer });
+  const parser = new PDFParse({ data: pdfBuffer, verbosity: 0 });
   try {
-    const result = await parser.getText();
+    const result = await parser.getText({
+      lineEnforce: true,
+      cellSeparator: " ",
+    });
     return result.text || "";
   } finally {
     await parser.destroy().catch(() => {});
@@ -64,9 +67,14 @@ async function extractTextWithPdfParse(pdfBuffer: Buffer): Promise<string> {
 }
 
 /**
- * Deterministic Gradelink Official Transcript text parser (TypeScript port of scripts/parse_transcript.py).
+ * Deterministic Gradelink Official Transcript text parser (enhanced TypeScript port of scripts/parse_transcript.py).
  */
 export function parseGradelinkText(fullText: string, filename: string): ParsedTranscriptResult {
+  const normalized = fullText
+    .replace(/\r\n/g, "\n")
+    .replace(/\t+/g, " ")
+    .replace(/\u00a0/g, " ");
+
   const filenameMatch = filename.match(/^(\d{4})\s*-\s*([^.]+)\.pdf$/i);
   const studentCode = filenameMatch ? filenameMatch[1].trim() : "0000";
   const nameFromFile = filenameMatch ? filenameMatch[2].trim() : filename.replace(/\.pdf$/i, "");
@@ -74,7 +82,7 @@ export function parseGradelinkText(fullText: string, filename: string): ParsedTr
   // 1. Name & Korean Name
   let nameEn = nameFromFile;
   let nameKo: string | null = null;
-  const nameMatch = fullText.match(/Name:\s*([^\n\r]+?)\s*Birth Date:/i);
+  const nameMatch = normalized.match(/Name:\s*([^\n]+?)\s*Birth Date:/i);
   if (nameMatch) {
     const rawName = nameMatch[1].trim();
     const koChars = rawName.match(/[\uAC00-\uD7AF]+/g);
@@ -88,46 +96,48 @@ export function parseGradelinkText(fullText: string, filename: string): ParsedTr
 
   // 2. Birth Date (MM/DD/YYYY -> YYYY-MM-DD)
   let birthDate: string | null = null;
-  const bMatch = fullText.match(/Birth Date:\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+  const bMatch = normalized.match(/Birth Date:\s*(\d{2})\/(\d{2})\/(\d{4})/i);
   if (bMatch) {
     birthDate = `${bMatch[3]}-${bMatch[1]}-${bMatch[2]}`;
   }
 
   // 3. Gender
   let gender: string | null = null;
-  const gMatch = fullText.match(/Gender:\s*(Female|Male|F|M)\b/i);
+  const gMatch = normalized.match(/Gender:\s*(Female|Male|F|M)\b/i);
   if (gMatch) {
     gender = gMatch[1].toUpperCase().startsWith("F") ? "F" : "M";
   }
 
   // 4. Dates
   let entryDate: string | null = null;
-  const eMatch = fullText.match(/Entry Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  const eMatch = normalized.match(/Entry Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
   if (eMatch) {
     entryDate = `${eMatch[3]}-${eMatch[1]}-${eMatch[2]}`;
   }
 
   let withdrawalDate: string | null = null;
-  const wMatch = fullText.match(/Withdrawal Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  const wMatch = normalized.match(/Withdrawal Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
   if (wMatch) {
     withdrawalDate = `${wMatch[3]}-${wMatch[1]}-${wMatch[2]}`;
   }
 
   let graduationDate: string | null = null;
-  const grMatch = fullText.match(/Graduation Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  const grMatch = normalized.match(/Graduation Date:\s*(\d{2})\/(\d{2})\/(\d{4})/);
   if (grMatch) {
     graduationDate = `${grMatch[3]}-${grMatch[1]}-${grMatch[2]}`;
   }
 
   // 5. Parent & Address
   let parentName: string | null = null;
-  const pMatch = fullText.match(/Parent\/Guardian:\s*([^\n\r]+?)(?=\s*Address:|\s*City:|$)/);
+  const pMatch = normalized.match(/Parent\/Guardian:\s*([^\n]+?)(?=\s*Address:|\s*City:|$)/);
   if (pMatch) {
     parentName = pMatch[1].trim();
   }
 
   let address: string | null = null;
-  const addrMatch = fullText.match(/Address:\s*([^\n\r]+?)\s*City:\s*([^\n\r]+?)\s*State:\s*([^\n\r]+?)(?:\s|$)/);
+  const addrMatch = normalized.match(
+    /Address:\s*([^\n]+?)\s*City:\s*([^\n]+?)\s*State:\s*([^\n]+?)(?:\s|$)/
+  );
   if (addrMatch) {
     address = `${addrMatch[1].trim()}, ${addrMatch[2].trim()}, ${addrMatch[3].trim()}`;
   }
@@ -135,7 +145,9 @@ export function parseGradelinkText(fullText: string, filename: string): ParsedTr
   // 6. Cumulative Reported GPA & Credits
   let reportedCumGpa: number | null = null;
   let reportedCredits: number | null = null;
-  const cumMatch = fullText.match(/Un-Weighted Cumulative GPA:\s*([\d.]+)\s*Cumulative Credits:\s*([\d.]+)/);
+  const cumMatch = normalized.match(
+    /Un-Weighted\s+Cumulative\s+GPA:\s*([\d.]+)\s+Cumulative\s+Credits:\s*([\d.]+)/i
+  );
   if (cumMatch) {
     reportedCumGpa = parseFloat(cumMatch[1]);
     reportedCredits = parseFloat(cumMatch[2]);
@@ -143,9 +155,9 @@ export function parseGradelinkText(fullText: string, filename: string): ParsedTr
 
   // 7. Summary entries: "Grade Level: 9   GPA: 4.00   Credits: 3.500"
   const termSummaries: TermSummary[] = [];
-  const summaryRegex = /Grade Level:\s*(\d+)\s+GPA:\s*([\d.]+)\s+Credits:\s*([\d.]+)/g;
+  const summaryRegex = /Grade Level:\s*(\d+)\s+GPA:\s*([\d.]+)\s+Credits:\s*([\d.]+)/gi;
   let sm: RegExpExecArray | null;
-  while ((sm = summaryRegex.exec(fullText)) !== null) {
+  while ((sm = summaryRegex.exec(normalized)) !== null) {
     termSummaries.push({
       gradeLevel: parseInt(sm[1], 10),
       gpa: parseFloat(sm[2]),
@@ -160,18 +172,18 @@ export function parseGradelinkText(fullText: string, filename: string): ParsedTr
   const semRegex = /(Semester\s+[12]\s+\d{4}-\d{4}|(?:Summer|Winter)\s+Semester\s+\d{4})/gi;
   const semMatches: Array<{ index: number; header: string }> = [];
   let semMatch: RegExpExecArray | null;
-  while ((semMatch = semRegex.exec(fullText)) !== null) {
+  while ((semMatch = semRegex.exec(normalized)) !== null) {
     semMatches.push({ index: semMatch.index, header: semMatch[1].trim() });
   }
 
-  const endIdxGlobal = fullText.indexOf("Un-Weighted Cumulative GPA");
-  const endOfSemesters = endIdxGlobal === -1 ? fullText.length : endIdxGlobal;
+  const endIdxGlobal = normalized.search(/Un-Weighted\s+Cumulative\s+GPA/i);
+  const endOfSemesters = endIdxGlobal === -1 ? normalized.length : endIdxGlobal;
 
   const semesters: ParsedSemester[] = [];
   for (let i = 0; i < semMatches.length; i++) {
     const startIdx = semMatches[i].index;
     const endIdx = i + 1 < semMatches.length ? semMatches[i + 1].index : endOfSemesters;
-    const block = fullText.slice(startIdx, endIdx);
+    const block = normalized.slice(startIdx, endIdx);
     const header = semMatches[i].header;
 
     let termName = "Semester 1";
@@ -179,7 +191,7 @@ export function parseGradelinkText(fullText: string, filename: string): ParsedTr
 
     const s1 = header.match(/^(Semester\s+[12])\s+(\d{4}-\d{4})$/i);
     if (s1) {
-      termName = s1[1].trim();
+      termName = s1[1].replace(/\s+/g, " ").trim();
       academicYear = s1[2].trim();
     } else {
       const s2 = header.match(/^(Summer|Winter)\s+Semester\s+(\d{4})$/i);
@@ -195,25 +207,30 @@ export function parseGradelinkText(fullText: string, filename: string): ParsedTr
     const reportedTermGpa = summary ? summary.gpa : null;
 
     const courses: ParsedCourse[] = [];
-    const lines = block.split(/\r?\n/);
-    let inClasses = false;
+    const lines = block.split("\n");
+    let sawHeader = false;
 
     for (const rawLine of lines) {
-      const lineStr = rawLine.trim();
+      const lineStr = rawLine.replace(/\s+/g, " ").trim();
       if (!lineStr) continue;
-      if (lineStr.includes("Class Title") && lineStr.includes("Credits")) {
-        inClasses = true;
+      if (/^--\s*\d+\s+of\s+\d+\s*--$/i.test(lineStr)) continue;
+
+      if (/Class Title|Course Title/i.test(lineStr)) {
+        sawHeader = true;
         continue;
       }
-      if (!inClasses) continue;
-      if (lineStr.startsWith("Semester ") || lineStr.startsWith("Un-Weighted")) {
-        break;
-      }
+      if (/^(Grade\s+Level:|GPA:|Credits:|Grade$)/i.test(lineStr)) continue;
+      if (lineStr.startsWith("Un-Weighted")) break;
+      if (sawHeader && /^Semester\s+[12]\s+\d{4}-\d{4}/i.test(lineStr)) break;
 
+      // Match: Title Grade Credits (with optional spaces/tabs normalized)
       const cm = lineStr.match(/^(.+?)\s+([A-D][+-]?|F|Pass|P|NM|N\/A|W)\s+([\d.]+)\s*$/i);
       if (cm) {
+        const cTitle = cm[1].trim();
+        // Skip summary rows that might accidentally match
+        if (/^(Grade\s+Level|GPA|Credits|Cumulative|Term)/i.test(cTitle)) continue;
         courses.push({
-          courseTitle: cm[1].trim(),
+          courseTitle: cTitle,
           letterGrade: cm[2].trim(),
           credits: parseFloat(cm[3]),
         });
@@ -283,15 +300,13 @@ function runPythonParser(pdfBuffer: Buffer, filename: string): Promise<ParsedTra
         }
 
         if (error) {
-          console.error("Python parser error:", stderr || error);
-          return reject(error);
+          return reject(new Error(stderr || error.message));
         }
 
         try {
           const result = JSON.parse(stdout);
           resolve(result);
         } catch (parseErr) {
-          console.error("Failed to parse python output JSON:", stdout);
           reject(parseErr);
         }
       }
@@ -308,7 +323,7 @@ async function parseWithGemini(
 ): Promise<ParsedTranscriptResult> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey.trim() === "" || apiKey === "your-gemini-api-key") {
-    throw new Error("GEMINI_API_KEY is not configured");
+    throw new Error("GEMINI_API_KEY not configured");
   }
 
   const genAI = new GoogleGenerativeAI(apiKey);
@@ -379,10 +394,11 @@ export async function parseGradelinkTranscriptPDF(
   pdfBuffer: Buffer,
   filename: string
 ): Promise<ParsedTranscriptResult> {
+  const diagnostics: string[] = [];
   const hasCourses = (r: ParsedTranscriptResult | null | undefined) =>
     Boolean(r && Array.isArray(r.semesters) && r.semesters.some((s) => s.courses?.length > 0));
 
-  // 1. Pure TypeScript pdf-parse v2 parser (works on both Vercel serverless and local)
+  // 1. Pure TypeScript pdf-parse v2 parser
   try {
     const text = await extractTextWithPdfParse(pdfBuffer);
     if (text.trim().length > 0) {
@@ -390,10 +406,17 @@ export async function parseGradelinkTranscriptPDF(
       if (hasCourses(tsResult)) {
         return tsResult;
       }
-      console.warn(`pdf-parse extracted text for ${filename}, but no course rows matched. Trying fallbacks.`);
+      const preview = text.replace(/\s+/g, " ").trim().slice(0, 140);
+      diagnostics.push(
+        `pdf-parse: text extracted (${text.length} chars) but 0 courses matched (semesters=${tsResult.semesters.length}, preview="${preview}")`
+      );
+    } else {
+      diagnostics.push("pdf-parse: extracted empty text (possibly scanned image PDF)");
     }
-  } catch (tsErr) {
-    console.warn(`pdf-parse failed for ${filename}:`, tsErr);
+  } catch (tsErr: unknown) {
+    diagnostics.push(
+      `pdf-parse: ${tsErr instanceof Error ? tsErr.message : String(tsErr)}`
+    );
   }
 
   // 2. Local Python pypdf parser fallback (only works when python + pypdf exist)
@@ -402,8 +425,11 @@ export async function parseGradelinkTranscriptPDF(
     if (hasCourses(pyResult)) {
       return pyResult;
     }
-  } catch (pyErr) {
-    console.warn(`Local python parser unavailable/failed for ${filename}:`, pyErr);
+    diagnostics.push("python: ran but returned 0 courses");
+  } catch (pyErr: unknown) {
+    diagnostics.push(
+      `python: ${pyErr instanceof Error ? pyErr.message.slice(0, 120) : String(pyErr)}`
+    );
   }
 
   // 3. Gemini API fallback
@@ -412,11 +438,13 @@ export async function parseGradelinkTranscriptPDF(
     if (hasCourses(geminiResult)) {
       return geminiResult;
     }
-  } catch (gErr) {
-    console.error(`Gemini fallback failed for ${filename}:`, gErr);
+    diagnostics.push("gemini: returned 0 courses");
+  } catch (gErr: unknown) {
+    diagnostics.push(
+      `gemini: ${gErr instanceof Error ? gErr.message.slice(0, 160) : String(gErr)}`
+    );
   }
 
-  throw new Error(
-    "PDF에서 성적(학기/과목) 데이터를 추출하지 못했습니다. Gradelink 공식 성적표 PDF인지 확인해주세요."
-  );
+  console.error(`All transcript parsers failed for ${filename}:`, diagnostics);
+  throw new Error(`성적 데이터 추출 실패 [${diagnostics.join(" | ")}]`);
 }
