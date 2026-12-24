@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { execFile } from "child_process";
+import { pathToFileURL } from "url";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -200,6 +201,19 @@ function ensurePdfJsPolyfills(): void {
 async function extractTextWithPdfParse(pdfBuffer: Buffer): Promise<string> {
   ensurePdfJsPolyfills();
   const { PDFParse } = await import("pdf-parse");
+
+  // Explicitly bind pdf.worker.mjs so Vercel serverless fake worker always resolves it
+  const workerCandidates = [
+    path.resolve(process.cwd(), "node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs"),
+    path.resolve(process.cwd(), "node_modules/pdf-parse/dist/pdf-parse/cjs/pdf.worker.mjs"),
+  ];
+  for (const candidate of workerCandidates) {
+    if (fs.existsSync(candidate)) {
+      PDFParse.setWorker(pathToFileURL(candidate).href);
+      break;
+    }
+  }
+
   const parser = new PDFParse({ data: pdfBuffer, verbosity: 0 });
   try {
     const result = await parser.getText({
