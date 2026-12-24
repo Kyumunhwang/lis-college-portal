@@ -50,9 +50,155 @@ interface TermSummary {
 }
 
 /**
+ * Polyfills browser globals required by pdf-parse v2 / pdfjs-dist v5 at module evaluation time
+ * in Node.js serverless environments (e.g., Vercel) where native @napi-rs/canvas may not load.
+ */
+function ensurePdfJsPolyfills(): void {
+  const g = globalThis as Record<string, unknown>;
+
+  if (typeof g.DOMMatrix === "undefined") {
+    class DOMMatrixPolyfill {
+      a = 1;
+      b = 0;
+      c = 0;
+      d = 1;
+      e = 0;
+      f = 0;
+
+      constructor(init?: number[] | string) {
+        if (Array.isArray(init) && init.length >= 6) {
+          [this.a, this.b, this.c, this.d, this.e, this.f] = init;
+        }
+      }
+
+      multiplySelf(other: Partial<DOMMatrixPolyfill>) {
+        const oa = other.a ?? 1;
+        const ob = other.b ?? 0;
+        const oc = other.c ?? 0;
+        const od = other.d ?? 1;
+        const oe = other.e ?? 0;
+        const of = other.f ?? 0;
+        const na = this.a * oa + this.c * ob;
+        const nb = this.b * oa + this.d * ob;
+        const nc = this.a * oc + this.c * od;
+        const nd = this.b * oc + this.d * od;
+        const ne = this.a * oe + this.c * of + this.e;
+        const nf = this.b * oe + this.d * of + this.f;
+        this.a = na;
+        this.b = nb;
+        this.c = nc;
+        this.d = nd;
+        this.e = ne;
+        this.f = nf;
+        return this;
+      }
+
+      preMultiplySelf(other: Partial<DOMMatrixPolyfill>) {
+        const oa = other.a ?? 1;
+        const ob = other.b ?? 0;
+        const oc = other.c ?? 0;
+        const od = other.d ?? 1;
+        const oe = other.e ?? 0;
+        const of = other.f ?? 0;
+        const na = oa * this.a + oc * this.b;
+        const nb = ob * this.a + od * this.b;
+        const nc = oa * this.c + oc * this.d;
+        const nd = ob * this.c + od * this.d;
+        const ne = oa * this.e + oc * this.f + oe;
+        const nf = ob * this.e + od * this.f + of;
+        this.a = na;
+        this.b = nb;
+        this.c = nc;
+        this.d = nd;
+        this.e = ne;
+        this.f = nf;
+        return this;
+      }
+
+      translate(tx = 0, ty = 0) {
+        return new DOMMatrixPolyfill([this.a, this.b, this.c, this.d, this.e, this.f]).multiplySelf({
+          a: 1,
+          b: 0,
+          c: 0,
+          d: 1,
+          e: tx,
+          f: ty,
+        });
+      }
+
+      scale(sx = 1, sy = sx) {
+        return new DOMMatrixPolyfill([this.a, this.b, this.c, this.d, this.e, this.f]).multiplySelf({
+          a: sx,
+          b: 0,
+          c: 0,
+          d: sy,
+          e: 0,
+          f: 0,
+        });
+      }
+
+      invertSelf() {
+        const det = this.a * this.d - this.b * this.c;
+        if (det === 0) return this;
+        const na = this.d / det;
+        const nb = -this.b / det;
+        const nc = -this.c / det;
+        const nd = this.a / det;
+        const ne = (this.c * this.f - this.d * this.e) / det;
+        const nf = (this.b * this.e - this.a * this.f) / det;
+        this.a = na;
+        this.b = nb;
+        this.c = nc;
+        this.d = nd;
+        this.e = ne;
+        this.f = nf;
+        return this;
+      }
+
+      toFloat64Array() {
+        return new Float64Array([this.a, this.b, this.c, this.d, this.e, this.f]);
+      }
+    }
+    g.DOMMatrix = DOMMatrixPolyfill;
+  }
+
+  if (typeof g.ImageData === "undefined") {
+    g.ImageData = class ImageDataPolyfill {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(data: Uint8ClampedArray | number, width?: number, height?: number) {
+        if (typeof data === "number") {
+          this.width = data;
+          this.height = width ?? 0;
+          this.data = new Uint8ClampedArray(this.width * this.height * 4);
+        } else {
+          this.data = data;
+          this.width = width ?? 0;
+          this.height = height ?? 0;
+        }
+      }
+    };
+  }
+
+  if (typeof g.Path2D === "undefined") {
+    g.Path2D = class Path2DPolyfill {
+      addPath() {}
+      moveTo() {}
+      lineTo() {}
+      bezierCurveTo() {}
+      quadraticCurveTo() {}
+      closePath() {}
+      rect() {}
+    };
+  }
+}
+
+/**
  * Extracts raw text from a PDF buffer using pdf-parse v2 (pure JS/TS, Vercel-compatible).
  */
 async function extractTextWithPdfParse(pdfBuffer: Buffer): Promise<string> {
+  ensurePdfJsPolyfills();
   const { PDFParse } = await import("pdf-parse");
   const parser = new PDFParse({ data: pdfBuffer, verbosity: 0 });
   try {
